@@ -1,29 +1,27 @@
-# RepoSteward · Coding Agent 生产控制面（v2.1 重构版）
+# RepoSteward · Coding Agent 生产控制面（v2.2 重构版）
 
-一个完全可本地运行、端到端闭环的 **Coding Agent 生产级控制面**，在保留 RepoSteward 核心不可变工程边界的基础上，完整打通 **Issue 智能整理 → 自动迭代修复闭环 → 真实 Git/GitHub PR 提交与合并**。
+一个完全可本地运行、端到端闭环的 **Coding Agent 生产级控制面**，在严守 RepoSteward 不可变工程边界的基础上，完整打通 **仓库健康体检 → Issue 智能整理与冲突波次排期 → SSE 流式自动迭代修复 → PR 安全预检与真实 Git/GitHub 交付合并**。
 
 ## 核心工程能力
 
-1. **Issue 整理中心（`backend/app/issue_manager.py`）**：支持从 GitHub 仓库一键同步 Open Issues（支持 `gh` CLI 或 PAT），也支持本地新建；自动完成 `bug / feature / chore / docs / security` 分类、`P0–P3` 优先级打分、基于 AST 索引的受影响文件定位与中英文重复 Issue 检测，并在人类审核确认后升级为受控 Task + 自动切出真实特性分支 `rs/issue-<num>-<slug>`。
-2. **自动化项目迭代引擎（`backend/app/auto_iterator.py`）**：严格按 **Plan → Patch（作用域守卫拦截 `AGENTS.md` 等受保护文件）→ Checkpoint（双因子乐观锁，不授予验证权）→ Isolated Sandbox Verifier（隔离副本 + 防 TOCTOU）→ Self-Healing Retry（失败日志驱动自愈）** 闭环执行；开箱支持零 Key 确定性引擎，也支持在 Web UI 右上角「模型 & GitHub」配置 OpenAI 兼容 LLM（GPT / DeepSeek / Claude / 本地 vLLM）。
-3. **真实 Git Commit & PR 交付门禁（`backend/app/git_pr.py` & `delivery_gate.py`）**：通过隔离验证后自动生成 Conventional Commit 消息与附带 `verification:<sha256>` 证据 ID 的 PR Markdown 草稿；一键执行真实 `git commit`，支持提交真实 GitHub PR（`git push` + GitHub API / `gh`）或本地 Git PR，经 Owner 审阅后执行真实 `git merge --no-ff` 并自动关闭关联 Issue。
-4. **SQLite WAL 台账、租约锁与审计日志（`backend/app/db.py`）**：Schema v3、读写分离连接、`BEGIN IMMEDIATE` 原子事务、`run_leases` 互斥锁、密钥脱敏配置与只追加审计日志。
-5. **AST 静态理解与双重盘点新鲜度（`backend/app/ast_indexer.py`）**：提取源码符号与 `code:<sha256>` 证据 ID，扫描前后双重盘点防竞态，源码改动 1 字节立即标为 `STALE`。
-6. **四级信任分级 Context Pack 预算引擎（`backend/app/context_engine.py`）**：区分权威策略 / 任务契约 / 独立证据 / Agent 未核验自述；必填超预算 **Fail-Loud 抛出 422**，支持导出不可变 Handoff Pack。
-7. **双因子乐观锁 Checkpoint 与幂等重放（`backend/app/task_ledger.py`）**：同时校验 `expected_revision` 与 `expected_snapshot`；相同 `idempotency_key` + 相同载荷安全重放，不同载荷 409 拒绝。
-8. **MCP 七工具单工作区 ScopedBridge（`backend/app/mcp_bridge.py`）**：`project / understanding / context / evidence / checkpoint / verification / operation` 强绑定单一 `workspace_id` 与 `scope_digest`，严格限制只读边界与 64KB 帧体积。
+1. **Issue 整理中心与多 Issue 冲突波次调度（`issue_manager.py` & `batch_planner.py`）**：一键同步 GitHub Open Issues（`gh` CLI / PAT）或本地新建，自动完成分类、`P0–P3` 优先级打分、AST 受影响文件定位与中英文重复检测；基于 AST 影响面自动构建文件重叠冲突图并拆分为不冲突并行波次（Wave 1 / Wave 2...）与 WIP 容量治理，经人工审阅后升级为受控 Task 并自动切出真实特性分支 `rs/issue-<num>-<slug>`。
+2. **SSE 实时流式自动迭代引擎 & 安全回滚（`auto_iterator.py`）**：通过 Server-Sent Events 实时推送 `初始化分支 → 组装 Context Pack → 补丁规划 → 原子写盘（拦截 AGENTS.md 等受保护文件）→ 双因子乐观锁 Checkpoint → 隔离沙箱验证（防 TOCTOU + Stale-on-Diff）→ 自愈重试` 全过程，并支持一键安全回滚未提交改动；内置零 Key 确定性引擎，也支持在「模型 & GitHub」配置 OpenAI 兼容大模型并实时检测连通性。
+3. **PR 安全预检门禁 & 真实 Git/GitHub 交付（`git_pr.py` & `delivery_gate.py`）**：提交前强制运行 6 项安全预检（硬编码 Token/私钥/API Key 泄漏拦截、受保护策略红线、`breakpoint()/pdb` 调试残留、Diff 爆炸半径预算、源码单测配对、特性分支隔离），自动生成携带 `verification:<sha256>` 证据 ID 的 PR 草稿并执行真实 `git commit`、GitHub PR / 本地 Git PR 与 Owner 审阅后 `git merge --no-ff` + 关联 Issue 自动关闭。
+4. **仓库开源健康度 & AI 协作就绪度体检（`repo_health.py`）**：对任意接入本地 Git 仓库进行 8 维度 0–100 分实时体检（`AGENTS.md` 策略、单测覆盖、Git 卫生、受信任 Profile、AST 语法与新鲜度、密钥安全、CI/CD、文档协议），支持一键补齐仓库定制 `AGENTS.md`。
+5. **SQLite WAL 台账、租约锁与可导出审计日志（`db.py`）**：Schema v3、读写分离连接、`BEGIN IMMEDIATE` 原子事务、`run_leases` 互斥锁、密钥脱敏存储、只追加审计日志筛选与 JSON 导出，以及全站 `⌘K / Ctrl+K` 命令面板。
+6. **AST 静态理解、四级信任 Context Pack 与 MCP 7 工具 `ScopedBridge`**：双重盘点防竞态、`code:<sha256>` 证据核验、Context 必填超预算 Fail-Loud 422 报错与单工作区 `scope_digest` 锁。
 
 ## 一键本地启动
 
 ```bash
-pip install -r requirements.txt   # 如环境尚未安装 fastapi/uvicorn/httpx
+pip install -r requirements.txt
 chmod +x start.sh
 ./start.sh
 ```
 
 浏览器打开：`http://127.0.0.1:8787`
 
-## 自动化测试
+## 自动化测试（11/11）
 
 ```bash
 python3 -m unittest discover -s tests -v

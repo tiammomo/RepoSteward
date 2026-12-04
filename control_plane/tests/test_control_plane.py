@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import sys
 import tempfile
@@ -340,6 +341,133 @@ class TestRepoStewardControlPlane(unittest.TestCase):
         ).json()
         self.assertTrue(s_put["llm_api_key_set"])
         self.assertNotIn("secret", s_put["llm_api_key_masked"])
+
+    def test_pr_readiness_secret_blocker_and_safe_task_rollback(self) -> None:
+        ws = self.client.get("/api/v1/workspaces").json()["items"][0]
+        task = self.client.get("/api/v1/tasks").json()["items"][0]
+        repo = Path(ws["repo_path"])
+        target = repo / "order_service" / "pricing.py"
+
+        # Inject a high-confidence fake token into working diff
+        original = target.read_text(encoding="utf-8")
+        target.write_text(
+            original + '\nLEAKED_TOKEN = "ghp_1234567890abcdefghij123456"\n',
+            encoding="utf-8",
+        )
+        # Re-scan & verify so delivery gate passes, isolating PR readiness blocker
+        self.client.post(f"/api/v1/workspaces/{ws['id']}/scan")
+        self.client.post(
+            f"/api/v1/tasks/{task['id']}/verify",
+            json={"profile_name": "unittest-suite"},
+        )
+
+        rd = self.client.get(f"/api/v1/tasks/{task['id']}/pr-readiness").json()
+        self.assertFalse(rd["ready_to_submit"])
+        self.assertTrue(any("密钥" in b for b in rd["blockers"]))
+
+        # Commit/PR submission MUST be hard-blocked with 403
+        sub = self.client.post(
+            f"/api/v1/tasks/{task['id']}/pr/submit", json={"mode": "local_git"}
+        )
+        self.assertEqual(sub.status_code, 403)
+
+        # Safe rollback wipes uncommitted leak & restores clean readiness
+        rb = self.client.post(f"/api/v1/tasks/{task['id']}/rollback")
+        self.assertEqual(rb.status_code, 200)
+        self.assertTrue(rb.json()["rolled_back"])
+        rd_after = self.client.get(f"/api/v1/tasks/{task['id']}/pr-readiness").json()
+        self.assertTrue(rd_after["ready_to_submit"])
+        self.assertEqual(rd_after["blockers"], [])
+
+    def test_sse_streaming_auto_iteration(self) -> None:
+        ws = self.client.get("/api/v1/workspaces").json()["items"][0]
+        self.client.post(f"/api/v1/workspaces/{ws['id']}/issues/auto-triage")
+        issues = self.client.get(f"/api/v1/issues?workspace_id={ws['id']}").json()[
+            "items"
+        ]
+        iss106 = next(i for i in issues if i["external_number"] == 106)
+        promo = self.client.post(
+            f"/api/v1/issues/{iss106['id']}/promote",
+            json={"reviewed_by": "tiammomo", "create_branch": True},
+        ).json()
+        task_id = promo["task_id"]
+
+        events: list[dict] = []
+        with self.client.stream(
+            "GET",
+            f"/api/v1/tasks/{task_id}/iterate/stream?engine=deterministic&profile_name=unittest-suite&max_iterations=2",
+        ) as resp:
+            self.assertEqual(resp.status_code, 200)
+            for line in resp.iter_lines():
+                if line.startswith("data: "):
+                    events.append(json.loads(line[6:]))
+
+        names = [e["event"] for e in events]
+        self.assertIn("init", names)
+        self.assertIn("context_ready", names)
+        self.assertIn("planned", names)
+        self.assertIn("patched", names)
+        self.assertIn("checkpoint_saved", names)
+        self.assertIn("verifying", names)
+        self.assertIn("round_complete", names)
+        self.assertEqual(names[-1], "finished")
+        self.assertEqual(events[-1]["result"]["status"], "succeeded")
+
+    def test_batch_maintenance_planner_conflict_waves_and_batch_triage(self) -> None:
+        ws = self.client.get("/api/v1/workspaces").json()["items"][0]
+        res = self.client.post(f"/api/v1/workspaces/{ws['id']}/batch-triage")
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertGreaterEqual(body["triaged_count"], 3)
+
+        plan = self.client.get(
+            f"/api/v1/workspaces/{ws['id']}/batch-plan?wip_limit=3&max_parallel=2"
+        ).json()
+        self.assertEqual(len(plan["batch_digest"]), 64)
+        self.assertEqual(plan["wip"]["wip_limit"], 3)
+        self.assertGreaterEqual(len(plan["waves"]), 1)
+        # Ensure no wave schedules two issues sharing an affected file
+        for wave in plan["waves"]:
+            seen_files: set[str] = set()
+            for item in wave["items"]:
+                item_files = set(item["affected_files"])
+                self.assertEqual(seen_files & item_files, set())
+                seen_files |= item_files
+
+    def test_repo_health_audit_agents_md_generation_and_connectivity_diag(self) -> None:
+        ws = self.client.get("/api/v1/workspaces").json()["items"][0]
+        h = self.client.get(f"/api/v1/workspaces/{ws['id']}/health").json()
+        self.assertEqual(len(h["checks"]), 8)
+        self.assertGreaterEqual(h["score"], 75)
+        self.assertFalse(h["can_generate_agents_md"])
+
+        # Link a fresh minimal repo lacking AGENTS.md and auto-generate it
+        bare_repo = self.tmp / "bare_project"
+        bare_repo.mkdir()
+        (bare_repo / "app.py").write_text(
+            "def hello() -> str:\n    return 'hi'\n", encoding="utf-8"
+        )
+        linked = self.client.post(
+            "/api/v1/workspaces",
+            json={"name": "bare-proj", "repo_path": str(bare_repo)},
+        ).json()
+        h_before = self.client.get(f"/api/v1/workspaces/{linked['id']}/health").json()
+        self.assertTrue(h_before["can_generate_agents_md"])
+
+        gen = self.client.post(
+            f"/api/v1/workspaces/{linked['id']}/generate-agents-md"
+        ).json()
+        self.assertTrue(gen["created"])
+        self.assertTrue((bare_repo / "AGENTS.md").is_file())
+        self.assertGreaterEqual(gen["health"]["score"], h_before["score"] + 15)
+
+        # Connectivity diagnostic & filtered audit query
+        diag = self.client.post("/api/v1/settings/test").json()
+        self.assertTrue(diag["llm"]["ok"])
+        audit = self.client.get(
+            "/api/v1/audit?entity_type=workspace&q=generate_agents_md"
+        ).json()
+        self.assertGreaterEqual(len(audit["items"]), 1)
 
 
 if __name__ == "__main__":

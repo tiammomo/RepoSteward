@@ -151,12 +151,40 @@ function init() {
             <label>GitHub Personal Access Token (用于远程 Issue 同步 &amp; 真实 PR 提交) ${cfg.github_token_set ? `<span class="badge badge-good">已配置 ${esc(cfg.github_token_masked)}</span>` : `<span class="badge">未配置 / 可用本机 gh CLI</span>`}</label>
             <input class="input mono" type="password" name="github_token" placeholder="ghp_...（留空保持不变）" />
           </div>
-          <div class="row" style="justify-content:flex-end;margin-top:6px;">
+          <div id="settings-diag-slot"></div>
+          <div class="row-between" style="margin-top:6px;">
+            <button type="button" class="btn btn-secondary" id="btn-test-conn">检测 LLM / GitHub 连通性</button>
             <button type="submit" class="btn btn-primary">保存配置</button>
           </div>
         </form>
         `,
         (mRoot, close) => {
+          mRoot.querySelector("#btn-test-conn")?.addEventListener("click", async (ev) => {
+            const b = ev.currentTarget;
+            const slot = mRoot.querySelector("#settings-diag-slot");
+            b.disabled = true;
+            b.textContent = "检测中…";
+            try {
+              const diag = await api.testSettings();
+              if (slot) {
+                slot.innerHTML = `
+                  <div class="stack" style="gap:6px;">
+                    <div class="alert ${diag.llm.ok ? "alert-good" : "alert-bad"} text-xs" style="padding:7px 10px;">
+                      <strong>LLM 引擎：</strong>${esc(diag.llm.message)}
+                    </div>
+                    <div class="alert ${diag.github.ok ? "alert-good" : "alert-warn"} text-xs" style="padding:7px 10px;">
+                      <strong>GitHub 鉴权：</strong>${esc(diag.github.message)}
+                    </div>
+                  </div>
+                `;
+              }
+            } catch (err) {
+              showToast(err.message, "bad");
+            } finally {
+              b.disabled = false;
+              b.textContent = "检测 LLM / GitHub 连通性";
+            }
+          });
           mRoot.querySelectorAll("[data-llm-preset]").forEach((btn) => {
             btn.addEventListener("click", () => {
               const [url, model] = (btn.getAttribute("data-llm-preset") || "").split("|");
@@ -217,7 +245,77 @@ function init() {
     }
   });
 
+  document.getElementById("btn-cmd-palette")?.addEventListener("click", () => {
+    openCommandPalette();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openCommandPalette();
+    }
+  });
+
   void renderCurrent();
+}
+
+function openCommandPalette() {
+  const cmds = [
+    { label: "前往：控制面总览", hint: "Overview", run: () => ctx.navigate("overview") },
+    { label: "前往：工作区 & AST 索引 + 仓库健康体检", hint: "Workspaces", run: () => ctx.navigate("workspaces") },
+    { label: "前往：Issue 整理中心 & 冲突波次排期", hint: "Issues", run: () => ctx.navigate("issues") },
+    { label: "前往：任务台账 & SSE 流式自动迭代 / PR 门禁", hint: "Tasks", run: () => ctx.navigate("tasks") },
+    { label: "前往：MCP 7工具桥接调试器", hint: "MCP", run: () => ctx.navigate("mcp") },
+    { label: "前往：只追加审计日志 & JSON 导出", hint: "Audit", run: () => ctx.navigate("audit") },
+    {
+      label: "打开：LLM 模型与 GitHub 连通性配置",
+      hint: "Settings",
+      run: () => document.getElementById("btn-open-settings")?.click(),
+    },
+    {
+      label: "切换：浅色 / 深色主题",
+      hint: "Theme",
+      run: () => document.getElementById("btn-theme-toggle")?.click(),
+    },
+  ];
+  openModal(
+    "全局命令面板 (⌘K / Ctrl+K)",
+    `
+      <div class="stack">
+        <input class="input" id="cmd-search" placeholder="输入关键词快速跳转（如 Issue / 迭代 / 健康 / MCP / 配置）…" autofocus />
+        <div class="stack" id="cmd-list" style="gap:6px;">
+          ${cmds
+            .map(
+              (c, idx) => `
+            <button type="button" class="list-item clickable row-between" data-cmd-idx="${idx}" style="width:100%;text-align:left;">
+              <span class="fw-bold text-sm">${esc(c.label)}</span>
+              <span class="badge">${esc(c.hint)}</span>
+            </button>
+          `
+            )
+            .join("")}
+        </div>
+      </div>
+    `,
+    (mRoot, close) => {
+      const inp = mRoot.querySelector("#cmd-search");
+      inp?.focus();
+      inp?.addEventListener("input", () => {
+        const q = inp.value.trim().toLowerCase();
+        mRoot.querySelectorAll("[data-cmd-idx]").forEach((btn) => {
+          const txt = btn.textContent.toLowerCase();
+          btn.style.display = !q || txt.includes(q) ? "" : "none";
+        });
+      });
+      mRoot.querySelectorAll("[data-cmd-idx]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.getAttribute("data-cmd-idx"));
+          close();
+          cmds[idx]?.run();
+        });
+      });
+    }
+  );
 }
 
 init();

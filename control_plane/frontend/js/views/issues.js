@@ -1,6 +1,6 @@
 import { api } from "../api.js";
 import { ICONS } from "../icons.js";
-import { esc, fmtTime, openModal, showToast } from "../ui.js";
+import { esc, fmtTime, openModal, shortHash, showToast } from "../ui.js";
 
 const PRIO_CLS = { P0: "badge-bad", P1: "badge-warn", P2: "" };
 const CAT_LABEL = {
@@ -23,7 +23,10 @@ export async function renderIssues(root, ctx) {
     ctx.state.issueWorkspaceId = ctx.state.selectedWorkspaceId || workspaces[0]?.id || "";
   }
   const statusFilter = ctx.state.issueFilter || "all";
-  const { items: issues } = await api.issues(ctx.state.issueWorkspaceId, statusFilter);
+  const [{ items: issues }, batchPlan] = await Promise.all([
+    api.issues(ctx.state.issueWorkspaceId, statusFilter),
+    ctx.state.issueWorkspaceId ? api.batchPlan(ctx.state.issueWorkspaceId).catch(() => null) : Promise.resolve(null),
+  ]);
   const activeWs = workspaces.find((w) => w.id === ctx.state.issueWorkspaceId);
 
   const counts = {
@@ -65,6 +68,64 @@ export async function renderIssues(root, ctx) {
         </div>
       </div>
     </div>
+
+    ${
+      batchPlan
+        ? `
+      <section class="card card-compact stack">
+        <div class="row-between">
+          <div class="row">
+            <span class="fw-bold text-sm">${ICONS.layers} 批量排期与冲突波次调度（Batch Maintenance Planner）</span>
+            <span class="badge ${batchPlan.wip.over_limit ? "badge-warn" : "badge-good"}">WIP ${batchPlan.wip.active_tasks}/${batchPlan.wip.wip_limit}${batchPlan.wip.over_limit ? " · 达上限" : ` · 剩余 ${batchPlan.wip.remaining_slots} 槽位`}</span>
+            <span class="badge badge-info">可并行 ${batchPlan.runnable_count} 项 · ${batchPlan.waves.length} 个波次</span>
+          </div>
+          <span class="mono text-xs muted">batch_digest: ${shortHash(batchPlan.batch_digest, 12)}</span>
+        </div>
+        ${
+          batchPlan.overlaps.length > 0
+            ? `<div class="alert alert-warn text-xs" style="padding:7px 10px;">
+                <strong>AST 文件重叠避冲突：</strong>
+                ${batchPlan.overlaps.map((o) => `#${o.left_issue} ↔ #${o.right_issue} 共享 <code>${esc(o.shared_files.join(", "))}</code>`).join("；")}（已自动错峰排入不同并行波次）。
+              </div>`
+            : ""
+        }
+        ${
+          batchPlan.waves.length === 0
+            ? `<div class="text-xs muted">暂无可排期的已整理待审 Issue（可先点击「一键智能整理」或新建 Issue）。</div>`
+            : `<div class="grid-3">
+                ${batchPlan.waves
+                  .map(
+                    (w) => `
+                  <div class="list-item stack" style="background:var(--bg-elevated);gap:6px;">
+                    <div class="row-between">
+                      <span class="badge badge-violet">Wave ${w.wave}</span>
+                      <span class="text-xs muted">可安全并行 ${w.parallel_count} 项</span>
+                    </div>
+                    ${w.items
+                      .map(
+                        (it) => `
+                      <div class="text-xs">
+                        <span class="badge ${PRIO_CLS[it.priority] || ""}" style="margin-right:4px;">${esc(it.priority)}</span>
+                        <strong>#${it.issue_number}</strong> ${esc(it.title)}
+                      </div>
+                    `
+                      )
+                      .join("")}
+                    ${
+                      w.files.length > 0
+                        ? `<div class="text-xs muted mono">涉及：${w.files.map((f) => esc(f)).join(", ")}</div>`
+                        : ""
+                    }
+                  </div>
+                `
+                  )
+                  .join("")}
+              </div>`
+        }
+      </section>
+    `
+        : ""
+    }
 
     <div class="stack">
       ${

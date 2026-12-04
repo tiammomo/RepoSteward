@@ -3,4 +3,6 @@ demo_repo/
 __pycache__/
 *.pyc
 .venv/
+.ruff_cache/
+.pytest_cache/
 .DS_Store
