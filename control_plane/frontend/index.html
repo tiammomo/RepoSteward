@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RepoSteward · Coding Agent 生产控制面</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">RS</div>
+          <div class="brand-text">
+            <div class="brand-name">RepoSteward</div>
+            <div class="brand-sub">Coding Agent 生产控制面</div>
+          </div>
+        </div>
+
+        <nav class="nav-list" id="nav-list" aria-label="主导航">
+          <button class="nav-item active" data-route="overview">
+            <span class="nav-icon" data-icon="dashboard"></span>
+            <span>控制面总览</span>
+          </button>
+          <button class="nav-item" data-route="workspaces">
+            <span class="nav-icon" data-icon="folder"></span>
+            <span>工作区 &amp; AST</span>
+          </button>
+          <button class="nav-item" data-route="issues">
+            <span class="nav-icon" data-icon="inbox"></span>
+            <span>Issue 整理中心</span>
+          </button>
+          <button class="nav-item" data-route="tasks">
+            <span class="nav-icon" data-icon="layers"></span>
+            <span>任务台账 &amp; 迭代</span>
+          </button>
+          <button class="nav-item" data-route="mcp">
+            <span class="nav-icon" data-icon="plug"></span>
+            <span>MCP 7工具桥接</span>
+          </button>
+          <button class="nav-item" data-route="audit">
+            <span class="nav-icon" data-icon="shield"></span>
+            <span>审计日志</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="ledger-pill">
+            <span class="pulse-dot"></span>
+            <span>SQLite WAL · 本地运行</span>
+          </div>
+          <button class="btn btn-ghost btn-sm btn-block" id="btn-reset-demo" title="重建内置演示仓库并重置初始状态">
+            <span data-icon="refresh"></span>
+            <span>重置演示环境</span>
+          </button>
+        </div>
+      </aside>
+
+      <div class="main-wrap">
+        <header class="topbar">
+          <div class="topbar-left">
+            <span class="topbar-kicker">CONTROL PLANE</span>
+            <span class="topbar-sep">/</span>
+            <h1 id="topbar-title" class="topbar-title">控制面总览</h1>
+          </div>
+          <div class="topbar-right">
+            <div id="topbar-status" class="topbar-status"></div>
+            <button class="btn btn-secondary btn-sm" id="btn-open-settings" title="配置 LLM 模型与 GitHub Token">
+              <span data-icon="settings"></span>
+              <span>模型 &amp; GitHub</span>
+            </button>
+            <button class="btn btn-secondary btn-sm" id="btn-global-refresh">
+              <span data-icon="refresh"></span>
+              <span>刷新</span>
+            </button>
+            <button class="btn btn-secondary btn-sm" id="btn-theme-toggle" title="切换深浅主题">
+              <span data-icon="moon"></span>
+            </button>
+          </div>
+        </header>
+
+        <main id="view-root" class="view-root"></main>
+      </div>
+    </div>
+
+    <div id="modal-root"></div>
+    <div id="toast-root" class="toast-stack" aria-live="polite"></div>
+
+    <script type="module" src="/static/js/app.js"></script>
+  </body>
+</html>

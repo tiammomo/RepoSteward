@@ -8,7 +8,7 @@ RepoSteward 帮助个人维护者和小团队管理多个 GitHub 项目：理解
 接续 Agent 会话、验证修改，并跟进 Issue 和 PR。你继续使用 Codex、Claude Code 或
 Copilot 编码；RepoSteward 在会话之外保存项目事实、决定、验证证据与维护规则。
 
-[快速开始](#快速开始) · [Codex 插件](#接入-codex-插件) · [MCP / Skills / A2A](#mcpskills-与-a2a) · [多项目管理](#管理多个已有项目) · [文档导航](#文档导航)
+[快速开始](#快速开始) · [一键本地生产控制面 (v2.1)](#一键本地生产控制面-v21) · [Codex 插件](#接入-codex-插件) · [MCP / Skills / A2A](#mcpskills-与-a2a) · [多项目管理](#管理多个已有项目) · [文档导航](#文档导航)
 
 ## 它能帮你做什么
 
@@ -47,6 +47,26 @@ uv run --no-dev reposteward understand query /absolute/path/to/project "symbol_o
 日常在其他项目目录使用时，按[独立安装指南](docs/local-installation.zh-CN.md)安装已核验的
 wheel。下文的 `reposteward` 命令均假定已完成独立安装；不要在另一个项目里沿用本仓库的
 `uv run` 环境。需要 MCP 或插件时，安装该 wheel 的 `mcp` extra。
+
+## 一键本地生产控制面 (v2.1)
+
+除了 `src/reposteward/` 核心 CLI 与 MCP 服务外，本仓库现已内置全新重构的 **Coding Agent 生产控制面（`control_plane/`）**，支持一条命令本地启动（`http://127.0.0.1:8787`），在不牺牲任何工程安全红线的前提下完整打通 **Issue 智能整理 → 自动化项目迭代闭环 → 真实 Git/GitHub PR 提交与合并**：
+
+- **Issue 整理中心**：一键同步 GitHub Open Issues（`gh` CLI 或 PAT）或本地新建；自动执行分类（`bug / feature / chore / docs / security`）、`P0–P3` 优先级打分、AST 受影响文件定位与中英文重复检测，经人工审阅后升级为受控任务并自动切出真实特性分支（`rs/issue-<num>-<slug>`）。
+- **自动化迭代引擎**：严格按 `规划（Plan）→ 作用域受控补丁（拦截 AGENTS.md 等受保护文件）→ 双因子乐观锁 Checkpoint → 隔离沙箱验证（防 TOCTOU + Stale-on-Diff）→ 失败日志驱动自愈重试` 执行；开箱内置零 Key 确定性引擎，也支持在页面右上角「模型 & GitHub」接入任意 OpenAI 兼容大模型。
+- **真实 Git Commit / PR 提交与四态门禁**：隔离验证通过后自动生成 Conventional Commit 与附带 `verification:<sha256>` 证据的 PR 草稿；一键完成真实 `git commit`、提交真实 GitHub PR（或本地 Git PR），并在 Owner 显式审阅通过后执行真实 `git merge --no-ff` 与关联 Issue 自动关闭。
+- **核心边界全可视化**：SQLite WAL 台账与租约锁、AST 新鲜度与 `code:<sha256>` 证据查看器、四级信任 Context Pack（必填超预算 Fail-Loud 422）与 MCP 七工具单工作区 `ScopedBridge` 调试器。
+
+```bash
+pip install -r control_plane/requirements.txt
+./control_plane/start.sh
+# 浏览器打开 http://127.0.0.1:8787
+
+# 运行控制面端到端自动化测试（7/7）
+python3 -m unittest discover -s control_plane/tests -v
+```
+
+详细说明见 [`control_plane/README.md`](control_plane/README.md)。
 
 ## 接入 Codex 插件
 

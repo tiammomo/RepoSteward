@@ -9,7 +9,7 @@ understand code, preserve task progress, resume agent sessions, verify changes, 
 Issues and pull requests. Keep coding with Codex, Claude Code or Copilot; RepoSteward
 stores project facts, decisions, verification evidence and maintenance rules outside the session.
 
-[Quick start](#quick-start) · [Codex plugin](#connect-the-codex-plugin) · [MCP / Skills / A2A](#mcp-skills-and-a2a) · [Multiple projects](#manage-existing-projects) · [Documentation](#documentation)
+[Quick start](#quick-start) · [Control Plane Web UI (v2.1)](#control-plane-web-ui-v21) · [Codex plugin](#connect-the-codex-plugin) · [MCP / Skills / A2A](#mcp-skills-and-a2a) · [Multiple projects](#manage-existing-projects) · [Documentation](#documentation)
 
 ## What it helps you do
 
@@ -52,6 +52,26 @@ For everyday use from other project directories, install a verified wheel using 
 [standalone installation guide (中文)](docs/local-installation.zh-CN.md). The remaining
 `reposteward` examples assume that installation; do not rely on this checkout's `uv run`
 environment after moving to another project. Install the wheel's `mcp` extra for MCP or plugins.
+
+## Control Plane Web UI (v2.1)
+
+In addition to the core CLI & MCP server under `src/reposteward/`, this repository includes a refactored, self-contained **Production Control Plane (`control_plane/`)** that runs locally in one command (`http://127.0.0.1:8787`) and closes the full **Issue Triage → Automated Iteration Loop → Real Git/GitHub PR Delivery & Merge** workflow while enforcing all RepoSteward safety invariants:
+
+- **Issue Triage Center**: Sync Open Issues from GitHub (`gh` CLI or PAT) or create local Issues; auto-classify (`bug / feature / chore / docs / security`), prioritize (`P0–P3`), locate AST-matched files, detect CJK/EN duplicates, and promote reviewed Issues into controlled Tasks with automatic Git feature branches (`rs/issue-<num>-<slug>`).
+- **Automated Iteration Loop**: Runs `Plan → Scoped Patch (protecting AGENTS.md) → Dual-Factor Optimistic-Lock Checkpoint → Isolated Sandbox Verification (anti-TOCTOU + Stale-on-Diff) → Self-Healing Retry`. Works zero-key out of the box with a deterministic engine, and optionally connects to any OpenAI-compatible LLM via the UI Settings drawer.
+- **Real Git Commit, PR Submission & Four-State Gate**: Generates Conventional Commit messages & PR Markdown drafts carrying `verification:<sha256>` evidence IDs; executes real `git commit`, submits GitHub PRs (via PAT/`gh`) or Local Git PRs, and performs real `git merge --no-ff` + Issue auto-close only after explicit Owner Review.
+- **Core Boundaries Built-In**: SQLite WAL ledger (`BEGIN IMMEDIATE` + `run_leases`), AST freshness & `code:<sha256>` evidence viewer, 4-tier Context Pack with Fail-Loud 422 budget guard, and 7-tool single-workspace `ScopedBridge` MCP debugger.
+
+```bash
+pip install -r control_plane/requirements.txt
+./control_plane/start.sh
+# Open http://127.0.0.1:8787
+
+# Run the control plane end-to-end test suite (7/7)
+python3 -m unittest discover -s control_plane/tests -v
+```
+
+See [`control_plane/README.md`](control_plane/README.md) for architecture details.
 
 ## Connect the Codex plugin
 
