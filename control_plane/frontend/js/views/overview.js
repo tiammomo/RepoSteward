@@ -39,6 +39,40 @@ export async function renderOverview(root, ctx) {
       </div>
     </div>
 
+    <div class="card card-compact stack">
+      <div class="row-between">
+        <span class="fw-bold text-sm" style="display:inline-flex;align-items:center;gap:6px;">${ICONS.zap} 端到端研发交付流水线（点击直达各阶段）</span>
+        <span class="text-xs muted">按 <kbd style="padding:1px 5px;border:1px solid var(--border);border-radius:4px;font-family:monospace;">⌘K</kbd> / <kbd style="padding:1px 5px;border:1px solid var(--border);border-radius:4px;font-family:monospace;">Ctrl+K</kbd> 唤起全局命令面板</span>
+      </div>
+      <div class="grid-4" style="grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;">
+        <div class="list-item clickable" data-jump="issues" style="text-align:center;">
+          <div class="text-xs muted">1. Issue 整理</div>
+          <div class="fw-bold" style="font-size:20px;margin:2px 0;">${st.issues_open ?? 0}</div>
+          <div class="text-xs muted">开放需求 / 查重</div>
+        </div>
+        <div class="list-item clickable" data-jump="tasks" style="text-align:center;">
+          <div class="text-xs muted">2. 受控任务</div>
+          <div class="fw-bold" style="font-size:20px;margin:2px 0;">${st.tasks}</div>
+          <div class="text-xs muted">乐观锁台账</div>
+        </div>
+        <div class="list-item clickable" data-jump="tasks" style="text-align:center;">
+          <div class="text-xs muted">3. 自动迭代</div>
+          <div class="fw-bold" style="font-size:20px;margin:2px 0;">${st.iterations ?? 0}</div>
+          <div class="text-xs muted">SSE 规划与补丁</div>
+        </div>
+        <div class="list-item clickable" data-jump="tasks" style="text-align:center;">
+          <div class="text-xs muted">4. 隔离验证</div>
+          <div class="fw-bold" style="font-size:20px;margin:2px 0;">${st.verifications}</div>
+          <div class="text-xs muted">防 TOCTOU 回执</div>
+        </div>
+        <div class="list-item clickable" data-jump="tasks" style="text-align:center;">
+          <div class="text-xs muted">5. PR / 合入</div>
+          <div class="fw-bold" style="font-size:20px;margin:2px 0;color:var(--emerald);">${st.pull_requests ?? 0} / ${st.stage_counts.merged}</div>
+          <div class="text-xs muted">四态门禁闭环</div>
+        </div>
+      </div>
+    </div>
+
     <div class="card card-compact">
       <div class="row-between">
         <span class="fw-bold text-sm" style="display:inline-flex;align-items:center;gap:6px;">${ICONS.shield} 生产控制面安全不变量（强制生效）</span>
@@ -143,11 +177,11 @@ export async function renderOverview(root, ctx) {
               .map(
                 (a) => `
               <tr>
-                <td class="mono text-xs muted">${fmtTime(a.created_at)}</td>
-                <td><span class="badge badge-info">${esc(a.action)}</span></td>
-                <td class="mono text-xs">${esc(a.actor)}</td>
-                <td class="mono text-xs">${esc(a.entity_type)}:${esc(a.entity_id)}</td>
-                <td class="mono text-xs muted">${esc(JSON.stringify(a.detail))}</td>
+                <td class="mono text-xs muted" style="white-space:nowrap;">${fmtTime(a.created_at)}</td>
+                <td style="white-space:nowrap;"><span class="badge badge-info">${esc(a.action)}</span></td>
+                <td class="mono text-xs" style="white-space:nowrap;">${esc(a.actor)}</td>
+                <td class="mono text-xs" style="white-space:nowrap;">${esc(a.entity_type)}:${esc(a.entity_id)}</td>
+                <td class="mono text-xs muted" style="word-break:break-word;min-width:220px;">${esc(JSON.stringify(a.detail))}</td>
               </tr>
             `
               )
@@ -159,6 +193,9 @@ export async function renderOverview(root, ctx) {
   `;
 
   root.querySelector("#kpi-open-issues")?.addEventListener("click", () => ctx.navigate("issues"));
+  root.querySelectorAll("[data-jump]").forEach((el) => {
+    el.addEventListener("click", () => ctx.navigate(el.getAttribute("data-jump")));
+  });
   root.querySelector("#ov-goto-tasks")?.addEventListener("click", () => ctx.navigate("tasks"));
   root.querySelector("#ov-goto-ws")?.addEventListener("click", () => ctx.navigate("workspaces"));
   root.querySelector("#ov-goto-audit")?.addEventListener("click", () => ctx.navigate("audit"));

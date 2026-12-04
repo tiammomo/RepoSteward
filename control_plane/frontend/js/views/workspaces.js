@@ -9,8 +9,12 @@ export async function renderWorkspaces(root, ctx) {
   }
 
   let detail = null;
+  let health = null;
   if (ctx.state.selectedWorkspaceId) {
-    detail = await api.workspaceDetail(ctx.state.selectedWorkspaceId, ctx.state.symbolQuery || "");
+    [detail, health] = await Promise.all([
+      api.workspaceDetail(ctx.state.selectedWorkspaceId, ctx.state.symbolQuery || ""),
+      api.workspaceHealth(ctx.state.selectedWorkspaceId).catch(() => null),
+    ]);
   }
 
   const ws = detail?.workspace;
@@ -103,6 +107,50 @@ export async function renderWorkspaces(root, ctx) {
             : ""
         }
       </div>
+
+      ${
+        health
+          ? `
+        <section class="card card-compact stack">
+          <div class="row-between">
+            <div class="row">
+              <h3 class="card-title">${ICONS.shield} 仓库开源健康度 &amp; AI 协作就绪度体检</h3>
+              <span class="badge ${health.score >= 82 ? "badge-good" : health.score >= 65 ? "badge-warn" : "badge-bad"}">
+                ${health.score} / 100 · 等级 ${esc(health.grade)}
+              </span>
+            </div>
+            <div class="row">
+              ${
+                health.can_generate_agents_md
+                  ? `<button class="btn btn-primary btn-xs" id="btn-gen-agents-md">${ICONS.sparkles} 一键生成 AGENTS.md</button>`
+                  : `<span class="badge badge-good">AGENTS.md 策略已就位</span>`
+              }
+            </div>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" style="width:${health.score}%;background:${health.score >= 82 ? "var(--emerald)" : health.score >= 65 ? "var(--amber)" : "var(--rose)"};"></div>
+          </div>
+          <div class="grid-4">
+            ${(health.checks || [])
+              .map(
+                (ck) => `
+              <div class="list-item stack" style="gap:4px;background:var(--bg-elevated);">
+                <div class="row-between">
+                  <span class="badge ${ck.status === "pass" ? "badge-good" : ck.status === "warn" ? "badge-warn" : "badge-bad"}">${ck.points}/${ck.max_points}</span>
+                  <span class="text-xs muted">${ck.status.toUpperCase()}</span>
+                </div>
+                <div class="fw-bold text-xs">${esc(ck.title)}</div>
+                <div class="text-xs muted">${esc(ck.detail)}</div>
+                ${ck.action_hint ? `<div class="text-xs" style="color:var(--brand);">${esc(ck.action_hint)}</div>` : ""}
+              </div>
+            `
+              )
+              .join("")}
+          </div>
+        </section>
+      `
+          : ""
+      }
 
       <div class="split-even">
         <section class="card">
@@ -347,6 +395,16 @@ export async function renderWorkspaces(root, ctx) {
         });
       }
     );
+  });
+
+  root.querySelector("#btn-gen-agents-md")?.addEventListener("click", async () => {
+    try {
+      const res = await api.generateAgentsMd(ws.id);
+      showToast(`已生成 AGENTS.md，仓库健康分提升至 ${res.health.score}/100`, "good");
+      ctx.refresh();
+    } catch (err) {
+      showToast(err.message, "bad");
+    }
   });
 
   root.querySelector("#btn-add-profile")?.addEventListener("click", () => {

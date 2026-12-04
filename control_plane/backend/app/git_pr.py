@@ -16,6 +16,270 @@ from .db import LedgerStore, new_id, safe_git_env, utc_now_iso
 from .delivery_gate import evaluate_delivery_gate
 from .issue_manager import parse_github_repo
 
+SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("GitHub Token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+    ("GitHub Fine-Grained PAT", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{24,}\b")),
+    ("OpenAI / Anthropic Key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b")),
+    ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    (
+        "Private Key PEM",
+        re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"),
+    ),
+    (
+        "Hardcoded Secret Literal",
+        re.compile(
+            r"""(?i)\b(?:api_key|secret_key|access_token|private_token|db_password)\s*=\s*["'][^"'\s]{10,}["']"""
+        ),
+    ),
+]
+
+DEBUG_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("Python breakpoint()", re.compile(r"\bbreakpoint\s*\(")),
+    ("pdb trace", re.compile(r"\bpdb\.set_trace\s*\(|\bimport\s+pdb\b")),
+    ("Debug print", re.compile(r"""\b(?:print|console\.log)\s*\(\s*["']DEBUG""")),
+    (
+        "Temporary TODO marker",
+        re.compile(r"\b(?:FIXME|TODO)\s*:\s*REMOVE\b", re.IGNORECASE),
+    ),
+]
+
+PROTECTED_POLICY_FILES = {"AGENTS.md"}
+
+
+def evaluate_pr_readiness(
+    store: LedgerStore,
+    task_id: str,
+    *,
+    max_diff_lines: int = 400,
+) -> dict[str, Any]:
+    """Run pre-PR security, secret leak, debug residue, blast-radius, and policy checks."""
+    git_status = get_git_delivery_status(store, task_id)
+    gate = evaluate_delivery_gate(store, task_id)
+
+    diff_text = git_status.get("diff_text") or ""
+    added_lines: list[tuple[str, str]] = []
+    added_count = 0
+    deleted_count = 0
+    touched_files: list[str] = list(git_status.get("dirty_files") or [])
+
+    current_file = ""
+    for line in diff_text.splitlines():
+        if line.startswith("+++ b/"):
+            current_file = line[6:].strip()
+            if current_file and current_file not in touched_files:
+                touched_files.append(current_file)
+        elif line.startswith("+") and not line.startswith("+++"):
+            added_count += 1
+            added_lines.append((current_file or "(diff)", line[1:]))
+        elif line.startswith("-") and not line.startswith("---"):
+            deleted_count += 1
+
+    secret_hits: list[dict[str, str]] = []
+    debug_hits: list[dict[str, str]] = []
+    for fname, content in added_lines:
+        for label, pat in SECRET_PATTERNS:
+            if pat.search(content):
+                secret_hits.append(
+                    {"file": fname, "rule": label, "snippet": content.strip()[:80]}
+                )
+        for label, pat in DEBUG_PATTERNS:
+            if pat.search(content):
+                debug_hits.append(
+                    {"file": fname, "rule": label, "snippet": content.strip()[:80]}
+                )
+
+    tampered_policy = [
+        f for f in touched_files if Path(f).name in PROTECTED_POLICY_FILES
+    ]
+    total_churn = added_count + deleted_count
+    py_source_touched = [
+        f
+        for f in touched_files
+        if f.endswith(".py") and not Path(f).name.startswith("test_")
+    ]
+    test_touched = [
+        f
+        for f in touched_files
+        if "test" in Path(f).name.lower() or "/tests/" in f or f.startswith("tests/")
+    ]
+
+    checks: list[dict[str, Any]] = []
+    blockers: list[str] = []
+    warnings: list[str] = []
+
+    if secret_hits:
+        msg = f"检测到 {len(secret_hits)} 处疑似密钥/凭证硬编码（{secret_hits[0]['rule']} @ {secret_hits[0]['file']}），已阻断提交"
+        blockers.append(msg)
+        checks.append(
+            {
+                "id": "secret_scan",
+                "title": "密钥与凭证防泄漏扫描",
+                "status": "fail",
+                "severity": "block",
+                "detail": msg,
+                "hits": secret_hits[:5],
+            }
+        )
+    else:
+        checks.append(
+            {
+                "id": "secret_scan",
+                "title": "密钥与凭证防泄漏扫描",
+                "status": "pass",
+                "severity": "info",
+                "detail": f"已扫描 {added_count} 行新增代码，未发现硬编码 Token / 私钥 / API Key。",
+                "hits": [],
+            }
+        )
+
+    if tampered_policy:
+        msg = (
+            f"检测到受保护策略文件被修改：{', '.join(tampered_policy)}，已阻断自动提交"
+        )
+        blockers.append(msg)
+        checks.append(
+            {
+                "id": "policy_guard",
+                "title": "受保护策略文件红线",
+                "status": "fail",
+                "severity": "block",
+                "detail": msg,
+                "hits": tampered_policy,
+            }
+        )
+    else:
+        checks.append(
+            {
+                "id": "policy_guard",
+                "title": "受保护策略文件红线",
+                "status": "pass",
+                "severity": "info",
+                "detail": "AGENTS.md 等权威策略文件未被补丁篡改。",
+                "hits": [],
+            }
+        )
+
+    if debug_hits:
+        msg = f"发现 {len(debug_hits)} 处调试代码残留（{debug_hits[0]['rule']} @ {debug_hits[0]['file']}）"
+        warnings.append(msg)
+        checks.append(
+            {
+                "id": "debug_residue",
+                "title": "调试残留检查（breakpoint/pdb/DEBUG）",
+                "status": "warn",
+                "severity": "warn",
+                "detail": msg,
+                "hits": debug_hits[:5],
+            }
+        )
+    else:
+        checks.append(
+            {
+                "id": "debug_residue",
+                "title": "调试残留检查（breakpoint/pdb/DEBUG）",
+                "status": "pass",
+                "severity": "info",
+                "detail": "未发现 breakpoint() / pdb / 调试日志残留。",
+                "hits": [],
+            }
+        )
+
+    if total_churn > max_diff_lines:
+        msg = f"变更规模 {total_churn} 行（+{added_count}/-{deleted_count}）超过建议阈值 {max_diff_lines} 行，建议拆分为更小 PR"
+        warnings.append(msg)
+        checks.append(
+            {
+                "id": "diff_budget",
+                "title": "Diff 爆炸半径控制",
+                "status": "warn",
+                "severity": "warn",
+                "detail": msg,
+            }
+        )
+    else:
+        checks.append(
+            {
+                "id": "diff_budget",
+                "title": "Diff 爆炸半径控制",
+                "status": "pass",
+                "severity": "info",
+                "detail": f"变更共 {total_churn} 行（+{added_count}/-{deleted_count}），在 {max_diff_lines} 行安全预算内。",
+            }
+        )
+
+    if py_source_touched and not test_touched and not gate["stages"]["verified"]:
+        msg = "修改了业务源码但尚未补齐对应单测或通过隔离验证"
+        warnings.append(msg)
+        checks.append(
+            {
+                "id": "test_pairing",
+                "title": "源码变更与单测配对",
+                "status": "warn",
+                "severity": "warn",
+                "detail": msg,
+            }
+        )
+    else:
+        detail = (
+            f"已配对测试文件（{len(test_touched)} 个）且隔离验证通过。"
+            if test_touched and gate["stages"]["verified"]
+            else "已通过新鲜隔离沙箱验证或无未验证业务代码变更。"
+        )
+        checks.append(
+            {
+                "id": "test_pairing",
+                "title": "源码变更与单测配对",
+                "status": "pass",
+                "severity": "info",
+                "detail": detail,
+            }
+        )
+
+    cur_branch = git_status.get("current_branch", "")
+    base_branch = git_status.get("base_branch", "main")
+    if (
+        git_status.get("is_git")
+        and cur_branch == base_branch
+        and git_status.get("dirty")
+    ):
+        msg = f"当前位于默认主干 {base_branch}，提交时将自动切换至独立特性分支"
+        warnings.append(msg)
+        checks.append(
+            {
+                "id": "branch_isolation",
+                "title": "特性分支隔离卫生",
+                "status": "warn",
+                "severity": "warn",
+                "detail": msg,
+            }
+        )
+    else:
+        checks.append(
+            {
+                "id": "branch_isolation",
+                "title": "特性分支隔离卫生",
+                "status": "pass",
+                "severity": "info",
+                "detail": f"当前分支 {cur_branch or 'N/A'}（基线 {base_branch}）满足隔离规范。",
+            }
+        )
+
+    score = 100 - len(blockers) * 35 - len(warnings) * 10
+    score = max(0, min(100, score))
+
+    return {
+        "task_id": task_id,
+        "score": score,
+        "ready_to_submit": len(blockers) == 0,
+        "blockers": blockers,
+        "warnings": warnings,
+        "checks": checks,
+        "added_lines": added_count,
+        "deleted_lines": deleted_count,
+        "touched_files": touched_files,
+        "max_diff_lines": max_diff_lines,
+    }
+
 
 def _git(repo: Path, *args: str, timeout: int = 20) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -224,6 +488,10 @@ def commit_and_submit_pr(
         raise PermissionError(
             f"PR 提交被门禁拦截：{reasons or '必须先准备补丁并通过新鲜独立沙箱验证'}"
         )
+
+    readiness = evaluate_pr_readiness(store, task_id)
+    if not readiness["ready_to_submit"]:
+        raise PermissionError("PR 安全预检拦截：" + "；".join(readiness["blockers"]))
 
     with store.read() as conn:
         task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()

@@ -59,9 +59,20 @@ export const api = {
   executeMerge: (taskId) => request("POST", `/api/v1/tasks/${taskId}/gate/merge`, {}),
   gitDelivery: (taskId) => request("GET", `/api/v1/tasks/${taskId}/git-delivery`),
   prDraft: (taskId) => request("GET", `/api/v1/tasks/${taskId}/pr-draft`),
+  prReadiness: (taskId) => request("GET", `/api/v1/tasks/${taskId}/pr-readiness`),
+  rollbackTask: (taskId) => request("POST", `/api/v1/tasks/${taskId}/rollback`, {}),
   submitPR: (taskId, payload) => request("POST", `/api/v1/tasks/${taskId}/pr/submit`, payload),
   autoIterate: (taskId, payload) => request("POST", `/api/v1/tasks/${taskId}/iterate`, payload),
+  autoIterateStreamUrl: (taskId, params = {}) => {
+    const qs = new URLSearchParams(params).toString();
+    return `/api/v1/tasks/${taskId}/iterate/stream${qs ? `?${qs}` : ""}`;
+  },
   rollbackWorkspace: (wsId) => request("POST", `/api/v1/workspaces/${wsId}/rollback`, {}),
+  batchPlan: (wsId, wipLimit = 3, maxParallel = 2) =>
+    request("GET", `/api/v1/workspaces/${wsId}/batch-plan?wip_limit=${wipLimit}&max_parallel=${maxParallel}`),
+  batchTriage: (wsId) => request("POST", `/api/v1/workspaces/${wsId}/batch-triage`, {}),
+  workspaceHealth: (wsId) => request("GET", `/api/v1/workspaces/${wsId}/health`),
+  generateAgentsMd: (wsId) => request("POST", `/api/v1/workspaces/${wsId}/generate-agents-md`, {}),
 
   issues: (wsId = "", status = "all") =>
     request("GET", `/api/v1/issues?workspace_id=${encodeURIComponent(wsId)}&triage_status=${encodeURIComponent(status)}`),
@@ -72,8 +83,15 @@ export const api = {
 
   getSettings: () => request("GET", "/api/v1/settings"),
   updateSettings: (payload) => request("PUT", "/api/v1/settings", payload),
+  testSettings: () => request("POST", "/api/v1/settings/test", {}),
 
   mcpTools: () => request("GET", "/api/v1/mcp/tools"),
   mcpInvoke: (payload) => request("POST", "/api/v1/mcp/invoke", payload),
-  audit: (limit = 80) => request("GET", `/api/v1/audit?limit=${limit}`),
+  audit: (limit = 80, filters = {}) => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (filters.q) qs.set("q", filters.q);
+    if (filters.action) qs.set("action", filters.action);
+    if (filters.entity_type) qs.set("entity_type", filters.entity_type);
+    return request("GET", `/api/v1/audit?${qs.toString()}`);
+  },
 };

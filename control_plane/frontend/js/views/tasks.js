@@ -18,7 +18,11 @@ export async function renderTasks(root, ctx) {
 
   let detail = null;
   if (ctx.state.selectedTaskId) {
-    detail = await api.taskDetail(ctx.state.selectedTaskId);
+    const [taskDet, readiness] = await Promise.all([
+      api.taskDetail(ctx.state.selectedTaskId),
+      api.prReadiness(ctx.state.selectedTaskId).catch(() => null),
+    ]);
+    detail = { ...taskDet, readiness };
   }
 
   root.innerHTML = `
@@ -264,9 +268,10 @@ function renderIterateTab(detail, ctx) {
       </div>
 
       <div class="row-between">
-        <span class="text-xs muted">提示：在「Issue 整理中心」将 Issue #105（满减优惠券）或 #106（total_pages）转为任务后点启动，可直接观察自动写代码 + 加单测 + 沙箱全绿！</span>
-        <button class="btn btn-primary" id="btn-start-iteration">${ICONS.zap} 启动自动化迭代</button>
+        <span class="text-xs muted">提示：在「Issue 整理中心」将 Issue #105（满减优惠券）或 #106（total_pages）转为任务后点启动，可直接观察实时 SSE 流式规划 → 写码 → 加单测 → 沙箱全绿！</span>
+        <button class="btn btn-primary" id="btn-start-iteration">${ICONS.zap} 启动流式自动迭代 (SSE)</button>
       </div>
+      <div id="iter-live-stream" class="stack" style="display:none;background:var(--bg-elevated);border:1px solid var(--border);border-radius:10px;padding:12px;"></div>
     </section>
 
     <section class="card stack">
@@ -328,7 +333,7 @@ function renderIterateTab(detail, ctx) {
 }
 
 function renderGateTab(detail) {
-  const { task, gate, profiles, git = {} } = detail;
+  const { task, gate, profiles, git = {}, readiness = null } = detail;
   const prs = git.pull_requests || [];
   return `
     <div class="split-even">
@@ -357,6 +362,36 @@ function renderGateTab(detail) {
                   )
                   .join("")}
               </div>`
+        }
+
+        ${
+          readiness
+            ? `
+          <div class="card card-compact stack" style="background:var(--bg-elevated);">
+            <div class="row-between">
+              <span class="fw-bold text-sm">${ICONS.shield} PR 提交前安全预检（密钥 / 策略红线 / 调试残留 / Diff 预算）</span>
+              <span class="badge ${readiness.ready_to_submit ? (readiness.score >= 90 ? "badge-good" : "badge-warn") : "badge-bad"}">
+                ${readiness.ready_to_submit ? `安全评分 ${readiness.score}/100` : `阻断 (${readiness.blockers.length} 项高危)`}
+              </span>
+            </div>
+            <div class="stack" style="gap:6px;">
+              ${(readiness.checks || [])
+                .map(
+                  (ck) => `
+                <div class="row-between text-xs" style="padding:5px 8px;border-radius:6px;background:var(--bg-card);border:1px solid var(--border);">
+                  <div class="row" style="gap:6px;">
+                    <span class="badge ${ck.status === "pass" ? "badge-good" : ck.status === "warn" ? "badge-warn" : "badge-bad"}">${ck.status.toUpperCase()}</span>
+                    <strong>${esc(ck.title)}</strong>
+                  </div>
+                  <span class="muted" style="text-align:right;">${esc(ck.detail)}</span>
+                </div>
+              `
+                )
+                .join("")}
+            </div>
+          </div>
+        `
+            : ""
         }
 
         <div class="card card-compact stack" style="background:var(--bg-elevated);">
@@ -827,32 +862,118 @@ function bindTaskWorkbenchEvents(root, detail, activeTab, ctx) {
       ctx.state.iterProfile = e.target.value;
     });
     root.querySelector("#btn-rollback-ws")?.addEventListener("click", async () => {
-      if (!confirm("确定回滚工作区所有未提交改动吗？")) return;
+      if (!confirm("确定回滚工作区所有未提交改动并清理未跟踪文件吗？")) return;
       try {
-        await api.rollbackWorkspace(workspace.id);
-        showToast("已回滚未提交改动并重新扫描 AST", "info");
+        await api.rollbackTask(task.id);
+        showToast("已安全回滚未提交改动并重新扫描 AST", "info");
         ctx.refresh();
       } catch (err) {
         showToast(err.message, "bad");
       }
     });
-    root.querySelector("#btn-start-iteration")?.addEventListener("click", async (e) => {
+    root.querySelector("#btn-start-iteration")?.addEventListener("click", (e) => {
       const btn = e.currentTarget;
+      const liveBox = root.querySelector("#iter-live-stream");
       btn.disabled = true;
-      btn.textContent = "自动化迭代执行中…";
-      try {
-        const res = await api.autoIterate(task.id, {
-          engine: root.querySelector("#iter-engine")?.value || "deterministic",
-          profile_name: root.querySelector("#iter-profile")?.value || "",
-          max_iterations: Number(root.querySelector("#iter-max-rounds")?.value || 3),
-          token_budget: Number(root.querySelector("#iter-budget")?.value || 2400),
-        });
-        showToast(res.summary, res.status === "succeeded" ? "good" : "warn", 5000);
-        ctx.refresh();
-      } catch (err) {
-        showToast(err.message, "bad", 5000);
-        btn.disabled = false;
-        btn.textContent = "启动自动化迭代";
+      btn.textContent = "SSE 实时迭代执行中…";
+
+      const params = {
+        engine: root.querySelector("#iter-engine")?.value || "deterministic",
+        profile_name: root.querySelector("#iter-profile")?.value || "",
+        max_iterations: String(Number(root.querySelector("#iter-max-rounds")?.value || 3)),
+        token_budget: String(Number(root.querySelector("#iter-budget")?.value || 2400)),
+      };
+      const streamUrl = api.autoIterateStreamUrl(task.id, params);
+
+      const events = [];
+      const renderLive = () => {
+        if (!liveBox) return;
+        liveBox.style.display = "flex";
+        liveBox.innerHTML = `
+          <div class="row-between">
+            <span class="fw-bold text-xs" style="color:var(--brand);">● SSE 实时执行事件流</span>
+            <span class="mono text-xs muted">${events.length} 事件</span>
+          </div>
+          ${events
+            .map(
+              (ev) => `
+            <div class="row-between text-xs" style="padding:4px 8px;border-radius:6px;background:var(--bg-card);border:1px solid var(--border);">
+              <span><span class="badge badge-info" style="margin-right:6px;">${esc(ev.tag)}</span>${esc(ev.text)}</span>
+              <span class="mono muted">${esc(ev.meta || "")}</span>
+            </div>
+          `
+            )
+            .join("")}
+        `;
+      };
+
+      if (typeof EventSource !== "undefined") {
+        const es = new EventSource(streamUrl);
+        es.onmessage = (msg) => {
+          let payload = {};
+          try {
+            payload = JSON.parse(msg.data || "{}");
+          } catch {
+            return;
+          }
+          const kind = payload.event || "";
+          if (kind === "init") {
+            events.push({ tag: "INIT", text: `已切出特性分支 ${payload.branch || "main"}，引擎 ${payload.engine}`, meta: payload.profile });
+          } else if (kind === "round_start") {
+            events.push({ tag: `R${payload.iteration}`, text: "正在组装受控 Context Pack（四级信任分级）…" });
+          } else if (kind === "context_ready") {
+            events.push({ tag: `R${payload.iteration}·CTX`, text: `Context Pack 就绪（省略 ${payload.omitted_count} 项）`, meta: `${payload.tokens_used}/${payload.token_budget} tok` });
+          } else if (kind === "planned") {
+            events.push({ tag: `R${payload.iteration}·PLAN`, text: payload.plan || "生成补丁方案", meta: `${payload.edit_count} 处编辑` });
+          } else if (kind === "patched") {
+            events.push({ tag: `R${payload.iteration}·PATCH`, text: `原子写入 ${(payload.edited_files || []).join(", ")}` });
+          } else if (kind === "checkpoint_saved") {
+            events.push({ tag: `R${payload.iteration}·CP`, text: `双因子乐观锁 Checkpoint v${payload.revision} 已落账`, meta: payload.snapshot });
+          } else if (kind === "verifying") {
+            events.push({ tag: `R${payload.iteration}·SANDBOX`, text: `正在隔离沙箱运行 ${payload.profile}…` });
+          } else if (kind === "round_complete") {
+            events.push({ tag: `R${payload.iteration}·DONE`, text: `沙箱结果：${String(payload.verification_status || "").toUpperCase()} (exit ${payload.exit_code})`, meta: `${payload.duration_ms}ms` });
+          } else if (kind === "round_error") {
+            events.push({ tag: `R${payload.iteration}·ERR`, text: payload.error || "本轮异常", meta: `${payload.duration_ms}ms` });
+          } else if (kind === "finished") {
+            es.close();
+            const res = payload.result || {};
+            showToast(res.summary || "自动化迭代执行完毕", res.status === "succeeded" ? "good" : "warn", 5000);
+            ctx.refresh();
+            return;
+          } else if (kind === "error") {
+            es.close();
+            showToast(payload.message || "流式迭代失败", "bad", 5000);
+            btn.disabled = false;
+            btn.textContent = "启动流式自动迭代 (SSE)";
+            return;
+          }
+          renderLive();
+        };
+        es.onerror = () => {
+          es.close();
+          if (btn.disabled) {
+            btn.disabled = false;
+            btn.textContent = "启动流式自动迭代 (SSE)";
+          }
+        };
+      } else {
+        api
+          .autoIterate(task.id, {
+            engine: params.engine,
+            profile_name: params.profile_name,
+            max_iterations: Number(params.max_iterations),
+            token_budget: Number(params.token_budget),
+          })
+          .then((res) => {
+            showToast(res.summary, res.status === "succeeded" ? "good" : "warn", 5000);
+            ctx.refresh();
+          })
+          .catch((err) => {
+            showToast(err.message, "bad", 5000);
+            btn.disabled = false;
+            btn.textContent = "启动流式自动迭代 (SSE)";
+          });
       }
     });
   }

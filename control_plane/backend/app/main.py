@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -19,7 +21,12 @@ from .ast_indexer import (
     read_code_evidence,
     scan_workspace,
 )
-from .auto_iterator import rollback_workspace_changes, run_auto_iteration
+from .auto_iterator import (
+    rollback_task_workspace,
+    rollback_workspace_changes,
+    run_auto_iteration,
+)
+from .batch_planner import batch_triage_workspace_issues, build_workspace_batch_plan
 from .context_engine import (
     ContextBudgetOverflowError,
     build_task_context_pack,
@@ -34,6 +41,7 @@ from .delivery_gate import (
 from .demo_seed import seed_if_empty
 from .git_pr import (
     commit_and_submit_pr,
+    evaluate_pr_readiness,
     execute_real_merge,
     generate_pr_draft,
     get_git_delivery_status,
@@ -46,6 +54,11 @@ from .issue_manager import (
     sync_github_issues,
 )
 from .mcp_bridge import MCP_TOOL_SPECS, ScopedBridge, ScopedBridgeError
+from .repo_health import (
+    audit_workspace_health,
+    generate_agents_policy,
+    test_connectivity,
+)
 from .task_ledger import OptimisticConflictError, create_task, save_checkpoint
 from .verifier import register_verification_profile, run_isolated_verification
 
@@ -803,6 +816,16 @@ def create_app(
     def get_task_pr_draft(task_id: str):
         return generate_pr_draft(store, task_id)
 
+    @app.get("/api/v1/tasks/{task_id}/pr-readiness")
+    def get_task_pr_readiness(
+        task_id: str, max_diff_lines: int = Query(default=400, ge=50, le=5000)
+    ):
+        return evaluate_pr_readiness(store, task_id, max_diff_lines=max_diff_lines)
+
+    @app.post("/api/v1/tasks/{task_id}/rollback")
+    def post_task_rollback(task_id: str):
+        return rollback_task_workspace(store, task_id, actor="operator")
+
     @app.post("/api/v1/tasks/{task_id}/pr/submit", status_code=201)
     def post_submit_pr(task_id: str, req: SubmitPRRequest):
         return commit_and_submit_pr(
@@ -828,9 +851,79 @@ def create_app(
             actor="auto-iterator",
         )
 
+    @app.get("/api/v1/tasks/{task_id}/iterate/stream")
+    def stream_auto_iterate(
+        task_id: str,
+        engine: str = Query(default="deterministic"),
+        profile_name: str = Query(default=""),
+        max_iterations: int = Query(default=3, ge=1, le=5),
+        token_budget: int = Query(default=2400, ge=300, le=16000),
+    ):
+        ev_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+        def worker() -> None:
+            try:
+                run_auto_iteration(
+                    store,
+                    task_id,
+                    engine=engine,
+                    profile_name=profile_name,
+                    max_iterations=max_iterations,
+                    token_budget=token_budget,
+                    actor="auto-iterator",
+                    on_event=ev_queue.put,
+                )
+            except (
+                KeyError,
+                ValueError,
+                PermissionError,
+                RuntimeError,
+                OSError,
+            ) as exc:
+                ev_queue.put({"event": "error", "message": str(exc)})
+            finally:
+                ev_queue.put(None)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+        def event_gen():
+            while True:
+                item = ev_queue.get()
+                if item is None:
+                    break
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            event_gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     @app.post("/api/v1/workspaces/{workspace_id}/rollback")
     def post_rollback_workspace(workspace_id: str):
         return rollback_workspace_changes(store, workspace_id, actor="operator")
+
+    @app.get("/api/v1/workspaces/{workspace_id}/batch-plan")
+    def get_workspace_batch_plan(
+        workspace_id: str,
+        wip_limit: int = Query(default=3, ge=1, le=20),
+        max_parallel: int = Query(default=2, ge=1, le=10),
+    ):
+        return build_workspace_batch_plan(
+            store, workspace_id, wip_limit=wip_limit, max_parallel=max_parallel
+        )
+
+    @app.post("/api/v1/workspaces/{workspace_id}/batch-triage")
+    def post_workspace_batch_triage(workspace_id: str):
+        return batch_triage_workspace_issues(store, workspace_id, actor="batch-triage")
+
+    @app.get("/api/v1/workspaces/{workspace_id}/health")
+    def get_workspace_health(workspace_id: str):
+        return audit_workspace_health(store, workspace_id)
+
+    @app.post("/api/v1/workspaces/{workspace_id}/generate-agents-md", status_code=201)
+    def post_generate_agents_md(workspace_id: str):
+        return generate_agents_policy(store, workspace_id, actor="operator")
 
     # ── Issues Triage & GitHub Sync ─────────────────────────────────────────
 
@@ -883,6 +976,10 @@ def create_app(
     def put_settings(req: UpdateSettingsRequest):
         return store.update_settings(req.model_dump(), actor="operator")
 
+    @app.post("/api/v1/settings/test")
+    def post_test_settings():
+        return test_connectivity(store)
+
     # ── MCP Seven-Tool Single-Workspace ScopedBridge ────────────────────────
 
     @app.get("/api/v1/mcp/tools")
@@ -899,10 +996,31 @@ def create_app(
     # ── Append-Only Audit Log ───────────────────────────────────────────────
 
     @app.get("/api/v1/audit")
-    def list_audit(limit: int = Query(default=60, ge=1, le=200)):
+    def list_audit(
+        limit: int = Query(default=60, ge=1, le=200),
+        q: str = Query(default=""),
+        action: str = Query(default=""),
+        entity_type: str = Query(default=""),
+    ):
+        clauses: list[str] = []
+        params: list[Any] = []
+        if action.strip():
+            clauses.append("action LIKE ?")
+            params.append(f"%{action.strip()}%")
+        if entity_type.strip():
+            clauses.append("entity_type = ?")
+            params.append(entity_type.strip())
+        if q.strip():
+            like = f"%{q.strip()}%"
+            clauses.append(
+                "(action LIKE ? OR actor LIKE ? OR entity_id LIKE ? OR detail_json LIKE ?)"
+            )
+            params.extend([like, like, like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with store.read() as conn:
             rows = conn.execute(
-                "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?", (limit,)
+                f"SELECT * FROM audit_logs {where_sql} ORDER BY id DESC LIMIT ?",
+                (*params, limit),
             ).fetchall()
         return {
             "items": [

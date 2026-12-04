@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -270,8 +271,14 @@ def run_auto_iteration(
     max_iterations: int = 3,
     token_budget: int = 2400,
     actor: str = "auto-iterator",
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute a bounded, policy-gated automated iteration loop with sandbox feedback."""
+
+    def emit(event_name: str, payload: dict[str, Any]) -> None:
+        if on_event is not None:
+            on_event({"event": event_name, "ts": utc_now_iso(), **payload})
+
     with store.read() as conn:
         task_row = conn.execute(
             "SELECT * FROM tasks WHERE id = ?", (task_id,)
@@ -349,8 +356,21 @@ def run_auto_iteration(
     final_summary = ""
     last_error = ""
 
+    emit(
+        "init",
+        {
+            "iteration_id": iter_id,
+            "branch": branch_name,
+            "engine": engine,
+            "model_name": model_name,
+            "profile": chosen_profile,
+            "max_iterations": max_iters,
+        },
+    )
+
     for round_idx in range(1, max_iters + 1):
         t0 = time.perf_counter()
+        emit("round_start", {"iteration": round_idx, "phase": "构建受控 Context Pack"})
         step_rec: dict[str, Any] = {
             "iteration": round_idx,
             "plan": "",
@@ -371,16 +391,34 @@ def run_auto_iteration(
                 token_budget=token_budget,
                 client_name=f"auto-{engine}",
             )
+            emit(
+                "context_ready",
+                {
+                    "iteration": round_idx,
+                    "tokens_used": pack["tokens_used"],
+                    "token_budget": token_budget,
+                    "omitted_count": pack["omitted_count"],
+                },
+            )
             if engine == "llm_openai":
                 plan, edits = _plan_llm_patch(store, repo, task, pack, last_error)
             else:
                 plan, edits = _plan_deterministic_patch(repo, task, last_error)
             step_rec["plan"] = plan
+            emit(
+                "planned",
+                {
+                    "iteration": round_idx,
+                    "plan": plan,
+                    "edit_count": len(edits),
+                },
+            )
 
             if edits:
                 touched = _apply_atomic_edits(repo, edits)
                 step_rec["edited_files"] = touched
                 scan_workspace(store, ws["id"], actor=actor)
+                emit("patched", {"iteration": round_idx, "edited_files": touched})
 
             git_meta = inspect_git_meta(repo)
             step_rec["diff_text"] = git_meta.get("diff_text", "")[:12_000]
@@ -407,8 +445,17 @@ def run_auto_iteration(
                 actor=actor,
             )
             step_rec["checkpoint_revision"] = cp["revision"]
+            emit(
+                "checkpoint_saved",
+                {
+                    "iteration": round_idx,
+                    "revision": cp["revision"],
+                    "snapshot": live_snap[:12],
+                },
+            )
 
             # Execute real isolated sandbox verification
+            emit("verifying", {"iteration": round_idx, "profile": chosen_profile})
             ver = run_isolated_verification(
                 store, task_id=task_id, profile_name=chosen_profile, actor=actor
             )
@@ -421,6 +468,16 @@ def run_auto_iteration(
             step_rec["output_tail"] = combined_out[-2000:]
             step_rec["duration_ms"] = int((time.perf_counter() - t0) * 1000)
             steps.append(step_rec)
+            emit(
+                "round_complete",
+                {
+                    "iteration": round_idx,
+                    "verification_status": ver["status"],
+                    "exit_code": ver["exit_code"],
+                    "duration_ms": step_rec["duration_ms"],
+                    "step": step_rec,
+                },
+            )
 
             if ver["status"] == "passed" and ver["exit_code"] == 0:
                 final_status = "succeeded"
@@ -442,6 +499,14 @@ def run_auto_iteration(
             steps.append(step_rec)
             last_error = str(exc)
             final_summary = f"第 {round_idx} 轮迭代中止：{exc}"
+            emit(
+                "round_error",
+                {
+                    "iteration": round_idx,
+                    "error": str(exc),
+                    "duration_ms": step_rec["duration_ms"],
+                },
+            )
             if engine == "deterministic":
                 break
 
@@ -471,7 +536,7 @@ def run_auto_iteration(
             actor=actor,
         )
 
-    return {
+    result = {
         "id": iter_id,
         "task_id": task_id,
         "engine": engine,
@@ -483,6 +548,8 @@ def run_auto_iteration(
         "steps": steps,
         "gate": evaluate_delivery_gate(store, task_id),
     }
+    emit("finished", {"result": result})
+    return result
 
 
 def rollback_workspace_changes(
@@ -502,6 +569,13 @@ def rollback_workspace_changes(
         check=False,
         env=safe_git_env(),
     )
+    subprocess.run(
+        ["git", "-C", str(repo), "clean", "-fd"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=safe_git_env(),
+    )
     scan_res = scan_workspace(store, workspace_id, actor=actor)
     with store.write_tx() as conn:
         store.record_audit(
@@ -513,3 +587,19 @@ def rollback_workspace_changes(
             actor=actor,
         )
     return {"rolled_back": True, "scan": scan_res}
+
+
+def rollback_task_workspace(
+    store: LedgerStore, task_id: str, actor: str = "operator"
+) -> dict[str, Any]:
+    with store.read() as conn:
+        task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if task is None:
+            raise KeyError(f"Task not found: {task_id}")
+    res = rollback_workspace_changes(store, task["workspace_id"], actor=actor)
+    return {
+        "rolled_back": True,
+        "task_id": task_id,
+        "scan": res["scan"],
+        "gate": evaluate_delivery_gate(store, task_id),
+    }
